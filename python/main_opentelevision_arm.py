@@ -16,8 +16,8 @@ import yaml
 from multiprocessing import shared_memory, Queue, Event
 from TeleVision import OpenTeleVision, VuerPreprocessor
 
-# import meshcat
-# import meshcat.geometry as g
+import meshcat
+import meshcat.geometry as g
 from pytransform3d import rotations
 
 ALIGN = np.array(
@@ -55,9 +55,9 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)-8s - 
 
 T_conv = np.array(
     [
-        [0, -1, 0, 0],
         [0, 0, 1, 0],
-        [1, 0, 0, 0],
+        [-1, 0, 0, 0],
+        [0, -1, 0, 0],
         [0, 0, 0, 1],
     ]
 )
@@ -270,6 +270,18 @@ def reset_safe_pose(robot: Union[rby.Robot_A, rby.Robot_M]):
     set_torso("torso_2", -1.0)
     set_torso("torso_3", 0.5)
 
+    # Right arm ready pose — radians directly
+    # (0°, -15°, 0°, -120°, 0°, 70°, 0°) → (0.0, -0.261799, 0.0, -2.094395, 0.0, 1.221730, 0.0)
+    """
+    set_torso("right_arm_1", 0.0)
+    set_torso("right_arm_2", -0.261799)  # -15°
+    set_torso("right_arm_3", 0.0)
+    set_torso("right_arm_4", -2.094395)  # -120°
+    set_torso("right_arm_5", 0.0)
+    set_torso("right_arm_6", 1.221730)  # 70°
+    set_torso("right_arm_7", 0.0)
+    """
+
     if STATE.joint_positions.size:
         q_full = STATE.joint_positions
         q_body[6:13] = [q_full[i] for i in right_arm_idx]
@@ -448,8 +460,6 @@ def main(args: argparse.Namespace):
             right_T[1, 3] = np.clip(right_T[1, 3], -0.5, -0.25)
             right_T[2, 3] = np.clip(right_T[2, 3], 0.9, 1.2)
 
-            """
-
             # Build and send the command
             right_builder = (
                 rby.CartesianImpedanceControlCommandBuilder()
@@ -485,7 +495,6 @@ def main(args: argparse.Namespace):
                     rby.ComponentBasedCommandBuilder().set_body_command(ctrl_builder)
                 )
             )
-        """
 
         except Exception as e:
             logging.error(e)

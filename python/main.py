@@ -1,610 +1,367 @@
 import argparse
 import logging
-import zmq
 import time
 import threading
 from dataclasses import dataclass
-import rby1_sdk as rby
-import socket
 from typing import Union
-import json
+
 import numpy as np
-from scipy.spatial.transform import Rotation as R, Slerp
-from gripper import Gripper
-from vr_control_state import VRControlState
-import pickle
+from scipy.spatial.transform import Rotation as R
+import rby1_sdk as rby
 
-logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s - %(levelname)-8s - %(message)s"
-)
+from pathlib import Path
+import yaml
+from multiprocessing import shared_memory, Queue, Event
 
-T_conv = np.array([
-    [0, -1, 0, 0],
-    [0, 0, 1, 0],
-    [1, 0, 0, 0],
-    [0, 0, 0, 1],
-])
+from TeleVision import OpenTeleVision, VuerPreprocessor
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)-8s - %(message)s")
 
 
+# ---------- Settings ----------
 @dataclass(frozen=True)
 class Settings:
-    dt: float = 0.1
-    hand_offset: float = np.array([0.0, 0.0, 0.0])
+    dt: float = 0.05  # 20 Hz
+    HOLD_SEC: float = 6.0
+    MIN_TIME: float = dt
 
-    T_hand_offset = np.identity(4)
-    T_hand_offset[0:3, 3] = hand_offset
+    # right arm impedance
+    right_joint_stiffness = [80, 80, 80, 80, 80, 80, 40]
+    right_joint_torque_limit = [30] * 7
 
-    vr_control_local_port: int = 5005
-    vr_control_meta_quest_port: int = 6000
+    # optional limits
+    right_limits = [
+        ("right_arm_3", -2.6, -0.5),
+        ("right_arm_5", 0.2, 1.9),
+    ]
 
-    mobile_linear_acceleration_gain: float = 0.15
-    mobile_angular_acceleration_gain: float = 0.15
-    mobile_linear_damping_gain: float = 0.3
-    mobile_angular_damping_gain: float = 0.3
+    # tool transform (flange->tool)
+    T_hand_offset = np.eye(4, dtype=float)
 
 
+# ---------- Robot state ----------
 class SystemContext:
     robot_model: Union[rby.Model_A, rby.Model_M] = None
-    vr_state: VRControlState = VRControlState()
-
-
-def open_zmq_pub_socket(bind_address: str) -> zmq.Socket:
-    context = zmq.Context()
-    socket = context.socket(zmq.PUB)
-    socket.bind(bind_address)
-    logging.info(f"ZMQ PUB server opened at {bind_address}")
-    return socket
+    joint_positions: np.ndarray = np.array([], dtype=float)
 
 
 def robot_state_callback(robot_state: rby.RobotState_A):
-    SystemContext.vr_state.joint_positions = robot_state.position
-    SystemContext.vr_state.center_of_mass = robot_state.center_of_mass
+    SystemContext.joint_positions = robot_state.position
 
 
-def connect_rby1(address: str, model: str = "a", no_head: bool = False):
-    logging.info(f"Attempting to connect to RB-Y1... (Address: {address}, Model: {model})")
+# ---------- RB-Y1 connect ----------
+def connect_rby1(address: str, model: str = "a"):
+    logging.info(f"Connecting RB-Y1 … ({address}, model={model})")
     robot = rby.create_robot(address, model)
+    if not robot.connect():
+        logging.critical("Failed to connect.")
+        raise SystemExit(1)
 
-    connected = robot.connect()
-    if not connected:
-        logging.critical("Failed to connect to RB-Y1. Exiting program.")
-        exit(1)
-    logging.info("Successfully connected to RB-Y1.")
-
-    servo_pattern = "^(?!head_).*" if no_head else ".*"
-    if not robot.is_power_on(servo_pattern):
-        logging.warning("Robot power is off. Turning it on...")
-        if not robot.power_on(servo_pattern):
-            logging.critical("Failed to power on. Exiting program.")
-            exit(1)
-        logging.info("Power turned on successfully.")
-    else:
-        logging.info("Power is already on.")
+    if not robot.is_power_on(".*"):
+        logging.warning("Power is OFF → turning ON …")
+        if not robot.power_on(".*"):
+            logging.critical("Power on failed.")
+            raise SystemExit(1)
 
     if not robot.is_servo_on(".*"):
-        logging.warning("Servo is off. Turning it on...")
+        logging.warning("Servo is OFF → turning ON …")
         if not robot.servo_on(".*"):
-            logging.critical("Failed to turn on the servo. Exiting program.")
-            exit(1)
-        logging.info("Servo turned on successfully.")
-    else:
-        logging.info("Servo is already on.")
+            logging.critical("Servo on failed.")
+            raise SystemExit(1)
 
     cm_state = robot.get_control_manager_state().state
-    if cm_state in [
+    if cm_state in (
         rby.ControlManagerState.State.MajorFault,
         rby.ControlManagerState.State.MinorFault,
-    ]:
-        logging.warning(f"Control Manager is in Fault state: {cm_state.name}. Attempting reset...")
+    ):
+        logging.warning(f"CM Fault: {cm_state.name} → reset …")
         if not robot.reset_fault_control_manager():
-            logging.critical("Failed to reset Control Manager. Exiting program.")
-            exit(1)
-        logging.info("Control Manager reset successfully.")
+            logging.critical("Reset CM failed.")
+            raise SystemExit(1)
+
     if not robot.enable_control_manager(unlimited_mode_enabled=True):
-        logging.critical("Failed to enable Control Manager. Exiting program.")
-        exit(1)
-    logging.info("Control Manager successfully enabled. (Unlimited Mode: enabled)")
+        logging.critical("Enable CM failed.")
+        raise SystemExit(1)
 
     SystemContext.robot_model = robot.model()
-    robot.start_state_update(robot_state_callback, 1 / Settings.dt)
-
+    robot.start_state_update(robot_state_callback, 1.0 / Settings.dt)
+    logging.info("RB-Y1 connected and state stream started.")
     return robot
 
 
-def setup_meta_quest_udp_communication(local_ip: str, local_port: int, meta_quest_ip: str, meta_quest_port: int,
-                                       power_off=None):
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        target_info = {
-            "ip": local_ip,
-            "port": local_port
-        }
-        message = json.dumps(target_info).encode('utf-8')
-        sock.sendto(message, (meta_quest_ip, meta_quest_port))
-        logging.info(f"Sent local PC info to Meta Quest: {target_info}")
+# ---------- TeleVision (ngrok) adapter ----------
+class NgrokTeleop:
+    """
+    Minimal adapter that yields right hand 6D pose [x,y,z,qx,qy,qz,qw] from TeleVision via ngrok.
+    """
 
-    def udp_server():
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server_sock:
-            server_sock.bind((local_ip, local_port))
-            logging.info(f"UDP server running to receive Meta Quest Controller data... {local_ip}:{local_port}")
-            while True:
-                data, addr = server_sock.recvfrom(4096)
-                udp_msg = data.decode('utf-8')
-                try:
-                    SystemContext.vr_state.controller_state = json.loads(udp_msg)
-                    if "left" in SystemContext.vr_state.controller_state["hands"]:
-                        buttons = SystemContext.vr_state.controller_state["hands"]["left"]["buttons"]
-                        primary_button = buttons["primaryButton"]
-                        secondary_button = buttons["secondaryButton"]
+    def __init__(self, config_file_path: str):
+        self.resolution = (720, 1280)
+        self.crop_w = 0
+        self.crop_h = 0
+        self.resolution_cropped = (
+            self.resolution[0] - self.crop_h,
+            self.resolution[1] - 2 * self.crop_w,
+        )
+        img_shape = (self.resolution_cropped[0], 2 * self.resolution_cropped[1], 3)
 
-                        SystemContext.vr_state.event_left_a_pressed |= primary_button
-                        SystemContext.vr_state.event_left_b_pressed |= secondary_button
+        self.shm = shared_memory.SharedMemory(
+            create=True, size=int(np.prod(img_shape)) * np.uint8().itemsize
+        )
+        _ = np.ndarray(img_shape, dtype=np.uint8, buffer=self.shm.buf)
 
-                        if primary_button:
-                            if power_off is not None:
-                                logging.warning("Left X button pressed. Shutting down power.")
-                                power_off()
+        image_queue = Queue()
+        toggle_streaming = Event()
 
-                    if "right" in SystemContext.vr_state.controller_state["hands"]:
-                        buttons = SystemContext.vr_state.controller_state["hands"]["right"]["buttons"]
-                        primary_button = buttons["primaryButton"]
-                        secondary_button = buttons["secondaryButton"]
+        self.tv = OpenTeleVision(
+            self.resolution_cropped, self.shm.name, image_queue, toggle_streaming, ngrok=True
+        )
+        self.processor = VuerPreprocessor()
 
-                        SystemContext.vr_state.event_right_a_pressed |= primary_button
-                        SystemContext.vr_state.event_right_b_pressed |= secondary_button
+        self.cfg = {}
+        if config_file_path and Path(config_file_path).exists():
+            with Path(config_file_path).open("r") as f:
+                self.cfg = yaml.safe_load(f) or {}
 
-                except json.JSONDecodeError as e:
-                    logging.warning(f"Failed to decode JSON: {e} (from {addr}) - received data: {message[:100]}")
+    def step(self):
+        _, _, right_wrist_mat, _, _ = self.processor.process(self.tv)
 
-    thread = threading.Thread(target=udp_server, daemon=True)
-    thread.start()
+        R_tv = right_wrist_mat[:3, :3]
+        p_tv = right_wrist_mat[:3, 3]
 
+        # Frame remap: TV {x:right,y:up,z:fwd} -> RB {x:fwd,y:left,z:up}
+        p_rb = np.array([p_tv[2], p_tv[1], -p_tv[0]], dtype=float)
 
-def handle_vr_button_event(robot: Union[rby.Robot_A, rby.Robot_M], no_head: bool):
-    if SystemContext.vr_state.event_right_a_pressed:
-        logging.info("Right A button pressed. Moving robot to ready pose.")
-        if robot.get_control_manager_state().control_state != rby.ControlManagerState.ControlState.Idle:
-            robot.cancel_control()
-        if robot.wait_for_control_ready(1000):
-            ready_pose = np.deg2rad(
-                [0.0, 45.0, -90.0, 45.0, 0.0, 0.0] +
-                [0.0, -15.0, 0.0, -120.0, 0.0, 70.0, 0.0] +
-                [0.0, 15.0, 0.0, -120.0, 0.0, 70.0, 0.0])
-            cbc = (
-                rby.ComponentBasedCommandBuilder()
-                .set_body_command(
-                    rby.JointImpedanceControlCommandBuilder()
-                    .set_command_header(rby.CommandHeaderBuilder().set_control_hold_time(1))
-                    .set_position(ready_pose)
-                    .set_stiffness([400.] * 6 + [60] * 7 + [60] * 7)
-                    .set_torque_limit([500] * 6 + [30] * 7 + [30] * 7)
-                    .set_minimum_time(2)
-                )
-            )
-            if not no_head:
-                cbc.set_head_command(
-                    rby.JointPositionCommandBuilder()
-                    .set_position([0.] * len(SystemContext.robot_model.head_idx))
-                    .set_minimum_time(2)
-                )
-            robot.send_command(
-                rby.RobotCommandBuilder().set_command(
-                    cbc
-                )
-            ).get()
-        SystemContext.vr_state.is_initialized = True
-        SystemContext.vr_state.is_stopped = False
+        R_tv2rb = R.from_euler("xyz", [0, -90, 0], degrees=True).as_matrix()
+        R_rb = R_tv2rb @ R_tv
 
-    elif SystemContext.vr_state.event_right_b_pressed:
-        logging.info("Right B button pressed. Stopping.")
-        SystemContext.vr_state.is_stopped = True
-
-    else:
-        return False
-
-    SystemContext.vr_state.event_right_a_pressed = False
-    SystemContext.vr_state.event_right_b_pressed = False
-    SystemContext.vr_state.event_left_a_pressed = False
-    SystemContext.vr_state.event_left_b_pressed = False
-
-    return True
+        quat_xyzw = R.from_matrix(R_rb).as_quat()
+        pose7 = np.concatenate([p_rb, quat_xyzw]).astype(float)
+        return pose7
 
 
-def pose_to_se3(position, rotation_quat):
-    T = np.eye(4)
-    T[:3, :3] = R.from_quat(rotation_quat).as_matrix()
-    T[:3, 3] = position
+# ---------- helpers ----------
+def pose7_to_T(pose7: np.ndarray) -> np.ndarray:
+    T = np.eye(4, dtype=float)
+    T[:3, :3] = R.from_quat(pose7[3:7]).as_matrix()
+    T[:3, 3] = pose7[0:3]
     return T
 
 
-def average_so3_slerp(R1: np.ndarray, R2: np.ndarray) -> np.ndarray:
-    # 두 회전을 Rotation 객체로 변환
-    rot1 = R.from_matrix(R1)
-    rot2 = R.from_matrix(R2)
+def move_to_ready_pose(robot: Union[rby.Robot_A, rby.Robot_M]):
+    """
+    main_official-style one-shot JointImpedance init, using BODY order:
+      [torso(6)] + [right(7)] + [left(7)].
+    All joints = 0 except: torso_1 = 0.5, torso_2 = -1.0, torso_3 = 0.5.
+    """
+    # Ensure control is idle / ready
+    if robot.get_control_manager_state().control_state != rby.ControlManagerState.ControlState.Idle:
+        robot.cancel_control()
+    if not robot.wait_for_control_ready(2000):
+        logging.warning("Control not ready; skip homing.")
+        return
 
-    # 보간 설정: t=0 => rot1, t=1 => rot2
-    slerp = Slerp([0, 1], R.concatenate([rot1, rot2]))
+    model = SystemContext.robot_model
+    names = list(model.robot_joint_names)
 
-    # 평균값은 중간지점 t=0.5
-    rot_avg = slerp(0.5)
-    return rot_avg.as_matrix()
+    torso_idx = list(getattr(model, "torso_idx", []))
+    right_arm_idx = list(getattr(model, "right_arm_idx", []))
+    left_arm_idx = list(getattr(model, "left_arm_idx", []))
+
+    if len(torso_idx) != 6 or len(right_arm_idx) != 7 or len(left_arm_idx) != 7:
+        logging.error(
+            f"Unexpected BODY group sizes: torso={len(torso_idx)}, right={len(right_arm_idx)}, left={len(left_arm_idx)} (expected 6/7/7)."
+        )
+        return
+
+    torso_names = [names[i] for i in torso_idx]
+
+    # BODY target vector
+    q_body = np.zeros(6 + 7 + 7, dtype=float)
+
+    # set torso_1..3 inside torso block (q_body[0..5])
+    def set_torso(jname: str, val: float):
+        try:
+            q_body[torso_names.index(jname)] = val
+        except ValueError:
+            logging.warning(f"[init] '{jname}' not found in torso group; skipping.")
+
+    set_torso("torso_1", 0.5)
+    set_torso("torso_2", -1.0)
+    set_torso("torso_3", 0.5)
+
+    # one-shot impedance (same pattern as main_official)
+    body_cmd = (
+        rby.JointImpedanceControlCommandBuilder()
+        .set_command_header(rby.CommandHeaderBuilder().set_control_hold_time(1))
+        .set_position(q_body.tolist())
+        .set_stiffness([400.0] * 6 + [60.0] * 7 + [60.0] * 7)
+        .set_torque_limit([500.0] * 6 + [30.0] * 7 + [30.0] * 7)
+        .set_minimum_time(2)
+    )
+
+    top = rby.ComponentBasedCommandBuilder().set_body_command(body_cmd)
+
+    logging.info(f"[init] torso names: {torso_names}")
+    logging.info(f"[init] torso setpoints: {q_body[0:6].tolist()}")
+
+    robot.send_command(rby.RobotCommandBuilder().set_command(top)).get()
+    # Return to idle so streaming can start cleanly
+    robot.cancel_control()
+    robot.wait_for_control_ready(1000)
+    logging.info("Init pose done (torso_1=0.5, torso_2=-1.0, torso_3=0.5; arms 0).")
 
 
-def publish_gv(sock: zmq.Socket):
-    while True:
-        sock.send(pickle.dumps(SystemContext.vr_state))
-        time.sleep(0.1)
-
-
+# ---------- main ----------
 def main(args: argparse.Namespace):
-    logging.info("=== VR Control System Starting ===")
-    logging.info(f"Server Address       : {args.server}")
-    logging.info(f"Local (UPC) IP       : {args.local_ip}:{Settings.vr_control_local_port}")
-    logging.info(f"Meta Quest IP        : {args.meta_quest_ip}:{Settings.vr_control_meta_quest_port}")
-    logging.info(f"Use Gripper          : {'No' if args.no_gripper else 'Yes'}")
-    logging.info(f"RB-Y1 gRPC Address   : {args.rby1}")
-    logging.info(f"RB-Y1 Model          : {args.rby1_model}")
-    logging.info(f"Use Head             : {'No' if args.no_head else 'Yes'}")
+    teleop = NgrokTeleop(args.teleop_config)
+    robot = connect_rby1(args.rby1, args.rby1_model)
 
-    socket = open_zmq_pub_socket(args.server)
-    robot = connect_rby1(args.rby1, args.rby1_model, args.no_head)
-    model = robot.model()
-    setup_meta_quest_udp_communication(args.local_ip, Settings.vr_control_local_port, args.meta_quest_ip,
-                                       Settings.vr_control_meta_quest_port, lambda: robot.power_off(".*"))
+    # Init at launch
+    move_to_ready_pose(robot)
 
-    gripper = None
-    if not args.no_gripper:
-        for arm in ["left", "right"]:
-            if not robot.set_tool_flange_output_voltage(arm, 12):
-                logging.error(f"Failed to supply 12V to tool flange. ({arm})")
-        time.sleep(0.5)
-        gripper = Gripper()
-        if not gripper.initialize(verbose=True):
-            exit(1)
-        gripper.homing()
-        gripper.start()
-        gripper.set_normalized_target(np.array([0.0, 0.0]))
+    # Wait for 's' / 'e'
+    key = input("Press 's' + Enter to start, 'e' + Enter to quit: ").strip().lower()
+    if key != "s":
+        # go home before exit
+        move_to_ready_pose(robot)
+        return
 
-    pub_thread = threading.Thread(target=publish_gv, args=(socket,), daemon=True)
-    pub_thread.start()
+    stop_event = threading.Event()
 
-    dyn_robot = robot.get_dynamics()
-    dyn_state = dyn_robot.make_state(["base", "link_torso_5", "link_right_arm_6", "link_left_arm_6"],
-                                     SystemContext.robot_model.robot_joint_names)
-    base_link_idx, link_torso_5_idx, link_right_arm_6_idx, link_left_arm_6_idx = 0, 1, 2, 3
+    def stdin_waiter(ev: threading.Event):
+        try:
+            while not ev.is_set():
+                s = input().strip().lower()
+                if s == "e":
+                    ev.set()
+                    break
+        except Exception:
+            ev.set()
 
-    next_time = time.monotonic()
+    threading.Thread(target=stdin_waiter, args=(stop_event,), daemon=True).start()
+
     stream = None
-    torso_reset = False
-    right_reset = False
-    left_reset = False
-    while True:
-        now = time.monotonic()
-        if now < next_time:
-            time.sleep(next_time - now)
-        next_time += Settings.dt
+    last_stream_fail_time = 0.0
+    RECONNECT_BACKOFF = 0.5
+    logging.info("Teleop (right arm only) running. Press 'e' + Enter to stop.")
 
-        if "hands" in SystemContext.vr_state.controller_state:
-            if "right" in SystemContext.vr_state.controller_state["hands"]:
-                right_controller = SystemContext.vr_state.controller_state["hands"]["right"]
-                if gripper is not None:
-                    gripper_target = gripper.get_normalized_target()
-                    gripper_target[0] = right_controller["buttons"]["trigger"]
-                    gripper.set_normalized_target(gripper_target)
-            if "left" in SystemContext.vr_state.controller_state["hands"]:
-                left_controller = SystemContext.vr_state.controller_state["hands"]["left"]
-                if gripper is not None:
-                    gripper_target = gripper.get_normalized_target()
-                    gripper_target[1] = 1. - left_controller["buttons"]["trigger"]
-                    gripper.set_normalized_target(gripper_target)
+    next_tick = time.monotonic()
 
-        if SystemContext.vr_state.joint_positions.size == 0:
-            continue
+    try:
+        while not stop_event.is_set():
+            now = time.monotonic()
+            if now < next_tick:
+                time.sleep(next_tick - now)
+            next_tick += Settings.dt
 
-        if handle_vr_button_event(robot, args.no_head):
-            if stream is not None:
-                stream.cancel()
-                stream = None
+            # (re)open stream
+            if stream is None:
+                if (time.monotonic() - last_stream_fail_time) < RECONNECT_BACKOFF:
+                    continue
+                if robot.wait_for_control_ready(500):
+                    try:
+                        stream = robot.create_command_stream()
+                        logging.info("Command stream created.")
+                    except Exception as e:
+                        logging.error(f"create_command_stream failed: {e}")
+                        last_stream_fail_time = time.monotonic()
+                        stream = None
+                        continue
+                else:
+                    continue
 
-        if not SystemContext.vr_state.is_initialized:
-            continue
-
-        if SystemContext.vr_state.is_stopped:
-            if stream is not None:
-                stream.cancel()
-                stream = None
-            SystemContext.vr_state.is_initialized = False
-            continue
-
-        logging.info(f"{SystemContext.vr_state.center_of_mass = }")
-
-        dyn_state.set_q(SystemContext.vr_state.joint_positions.copy())
-        dyn_robot.compute_forward_kinematics(dyn_state)
-
-        SystemContext.vr_state.base_pose = dyn_robot.compute_transformation(dyn_state, base_link_idx, link_torso_5_idx)
-        SystemContext.vr_state.torso_current_pose = dyn_robot.compute_transformation(dyn_state, base_link_idx,
-                                                                                     link_torso_5_idx)
-        SystemContext.vr_state.right_ee_current_pose = dyn_robot.compute_transformation(dyn_state, base_link_idx,
-                                                                                        link_right_arm_6_idx) @ Settings.T_hand_offset
-        SystemContext.vr_state.left_ee_current_pose = dyn_robot.compute_transformation(dyn_state, base_link_idx,
-                                                                                       link_left_arm_6_idx) @ Settings.T_hand_offset
-
-        trans_12 = dyn_robot.compute_transformation(dyn_state, 1, 2)
-        trans_13 = dyn_robot.compute_transformation(dyn_state, 1, 3)
-        center = (trans_12[:3, 3] + trans_13[:3, 3]) / 2
-        yaw = np.atan2(center[1], center[0])
-        pitch = np.atan2(-center[2], center[0]) - np.deg2rad(10)
-        yaw = np.clip(yaw, -np.deg2rad(29), np.deg2rad(29))
-        pitch = np.clip(pitch, -np.deg2rad(19), np.deg2rad(89))
-
-        # Tracking
-        if stream is None:
-            if robot.wait_for_control_ready(0):
-                stream = robot.create_command_stream()
-                SystemContext.vr_state.mobile_linear_velocity = np.array([0.0, 0.0])
-                SystemContext.vr_state.mobile_angular_velocity = 0.
-                SystemContext.vr_state.is_right_following = False
-                SystemContext.vr_state.is_left_following = False
-                SystemContext.vr_state.base_start_pose = SystemContext.vr_state.base_pose
-                SystemContext.vr_state.torso_locked_pose = SystemContext.vr_state.torso_current_pose
-                SystemContext.vr_state.right_hand_locked_pose = SystemContext.vr_state.right_ee_current_pose
-                SystemContext.vr_state.left_hand_locked_pose = SystemContext.vr_state.left_ee_current_pose
-
-        if "hands" in SystemContext.vr_state.controller_state:
-            if "right" in SystemContext.vr_state.controller_state["hands"]:
-                right_controller = SystemContext.vr_state.controller_state["hands"]["right"]
-                thumbstick_axis = right_controller["buttons"]["thumbstickAxis"]
-                acc = np.array([thumbstick_axis[1], thumbstick_axis[0]])
-                SystemContext.vr_state.mobile_linear_velocity += Settings.mobile_linear_acceleration_gain * acc
-                # SystemContext.vr_state.mobile_angular_velocity += Settings.mobile_angular_acceleration_gain * \
-                #                                                   thumbstick_axis[0]
-                SystemContext.vr_state.right_controller_current_pose = T_conv.T @ pose_to_se3(
-                    right_controller["position"],
-                    right_controller["rotation"]) @ T_conv
-
-                trigger_pressed = right_controller["buttons"]["grip"] > 0.8
-                if SystemContext.vr_state.is_right_following and not trigger_pressed:
-                    SystemContext.vr_state.is_right_following = False
-                if not SystemContext.vr_state.is_right_following and trigger_pressed:
-                    SystemContext.vr_state.right_controller_start_pose = SystemContext.vr_state.right_controller_current_pose
-                    SystemContext.vr_state.right_ee_start_pose = SystemContext.vr_state.right_ee_current_pose
-                    SystemContext.vr_state.is_right_following = True
-                    right_reset = True
-            else:
-                SystemContext.vr_state.is_right_following = False
-
-            if "left" in SystemContext.vr_state.controller_state["hands"]:
-                left_controller = SystemContext.vr_state.controller_state["hands"]["left"]
-                thumbstick_axis = left_controller["buttons"]["thumbstickAxis"]
-                # SystemContext.vr_state.mobile_linear_velocity += Settings.mobile_linear_acceleration_gain * \
-                #                                                  thumbstick_axis[1]
-                SystemContext.vr_state.mobile_angular_velocity += Settings.mobile_angular_acceleration_gain * \
-                                                                  thumbstick_axis[0]
-                SystemContext.vr_state.left_controller_current_pose = T_conv.T @ pose_to_se3(
-                    left_controller["position"],
-                    left_controller["rotation"]) @ T_conv
-
-                trigger_pressed = left_controller["buttons"]["grip"] > 0.8
-                if SystemContext.vr_state.is_left_following and not trigger_pressed:
-                    SystemContext.vr_state.is_left_following = False
-                if not SystemContext.vr_state.is_left_following and trigger_pressed:
-                    SystemContext.vr_state.left_controller_start_pose = SystemContext.vr_state.left_controller_current_pose
-                    SystemContext.vr_state.left_ee_start_pose = SystemContext.vr_state.left_ee_current_pose
-                    SystemContext.vr_state.is_left_following = True
-                    left_reset = True
-            else:
-                SystemContext.vr_state.is_left_following = False
-
-            if "head" in SystemContext.vr_state.controller_state:
-                head_controller = SystemContext.vr_state.controller_state["head"]
-                SystemContext.vr_state.head_controller_current_pose = T_conv.T @ pose_to_se3(
-                    head_controller["position"],
-                    head_controller["rotation"]) @ T_conv
-
-                following = SystemContext.vr_state.is_right_following and SystemContext.vr_state.is_left_following
-                if SystemContext.vr_state.is_torso_following and not following:
-                    SystemContext.vr_state.is_torso_following = False
-                if not SystemContext.vr_state.is_torso_following and following:
-                    SystemContext.vr_state.head_controller_start_pose = SystemContext.vr_state.head_controller_current_pose
-                    SystemContext.vr_state.torso_start_pose = SystemContext.vr_state.torso_current_pose
-                    SystemContext.vr_state.is_torso_following = True
-                    torso_reset = True
-            else:
-                SystemContext.vr_state.is_torso_following = False
-
-        SystemContext.vr_state.mobile_linear_velocity -= Settings.mobile_linear_damping_gain * SystemContext.vr_state.mobile_linear_velocity
-        SystemContext.vr_state.mobile_angular_velocity -= Settings.mobile_angular_damping_gain * SystemContext.vr_state.mobile_angular_velocity
-
-        if stream:
+            # pose from TeleVision
             try:
-                if SystemContext.vr_state.is_right_following:
-                    diff = np.linalg.inv(
-                        SystemContext.vr_state.right_controller_start_pose) @ SystemContext.vr_state.right_controller_current_pose
+                pose7 = teleop.step()
+                if pose7 is None or not np.isfinite(pose7).all():
+                    continue
 
-                    T_global2start = np.identity(4)
-                    T_global2start[:3, :3] = R.from_euler('y', 90, degrees=True).as_matrix()
-                    diff_global = T_global2start @ diff @ T_global2start.T
-
-                    T = np.identity(4)
-                    T[:3, :3] = SystemContext.vr_state.right_ee_start_pose[:3, :3]
-                    right_T = SystemContext.vr_state.right_ee_start_pose @ diff_global
-                    SystemContext.vr_state.right_hand_locked_pose = right_T
-                else:
-                    right_T = SystemContext.vr_state.right_hand_locked_pose
-
-                if SystemContext.vr_state.is_left_following:
-                    diff = np.linalg.inv(
-                        SystemContext.vr_state.left_controller_start_pose) @ SystemContext.vr_state.left_controller_current_pose
-
-                    T_global2start = np.identity(4)
-                    T_global2start[:3, :3] = R.from_euler('y', 90, degrees=True).as_matrix()
-                    diff_global = T_global2start @ diff @ T_global2start.T
-
-                    T = np.identity(4)
-                    T[:3, :3] = SystemContext.vr_state.left_ee_start_pose[:3, :3]
-                    left_T = SystemContext.vr_state.left_ee_start_pose @ diff_global
-                    SystemContext.vr_state.left_hand_locked_pose = left_T
-                else:
-                    left_T = SystemContext.vr_state.left_hand_locked_pose
-
-                if SystemContext.vr_state.is_torso_following:
-                    print('a')
-                    diff = np.linalg.inv(
-                        SystemContext.vr_state.head_controller_start_pose) @ SystemContext.vr_state.head_controller_current_pose
-                    print(SystemContext.vr_state.head_controller_start_pose)
-
-                    T = np.identity(4)
-                    T[:3, :3] = SystemContext.vr_state.torso_start_pose[:3, :3]
-                    torso_T = SystemContext.vr_state.torso_start_pose @ diff
-                    SystemContext.vr_state.torso_locked_pose = torso_T
-                else:
-                    torso_T = SystemContext.vr_state.torso_locked_pose
-
-                if args.whole_body:
-                    ctrl_builder = (
-                        rby.CartesianImpedanceControlCommandBuilder()
-                        .set_command_header(rby.CommandHeaderBuilder().set_control_hold_time(Settings.dt * 10))
-                        .set_minimum_time(Settings.dt * 1.01)
-                        .set_joint_stiffness([400.] * 6 + [60] * 7 + [60] * 7)
-                        .set_joint_torque_limit([500] * 6 + [30] * 7 + [30] * 7)
-                        .add_joint_limit("right_arm_3", -2.6, -0.5)
-                        .add_joint_limit("right_arm_5", 0.2, 1.9)
-                        .add_joint_limit("left_arm_3", -2.6, -0.5)
-                        .add_joint_limit("left_arm_5", 0.2, 1.9)
-                        .add_joint_limit("torso_1", -0.523598776, 1.3)
-                        .add_joint_limit("torso_2", -2.617993878, -0.2)
-                        .set_stop_joint_position_tracking_error(0)
-                        .set_stop_orientation_tracking_error(0)
-                        .set_stop_joint_position_tracking_error(0)
-                        .set_reset_reference(right_reset | left_reset | torso_reset)
-                    )
-                    ctrl_builder.add_target("base", "link_torso_5", torso_T, 1, np.pi * 0.5, 10, np.pi * 20)
-                    ctrl_builder.add_target("base", "link_right_arm_6", right_T @ np.linalg.inv(Settings.T_hand_offset),
-                                            2, np.pi * 2, 20, np.pi * 80)
-                    ctrl_builder.add_target("base", "link_left_arm_6", left_T @ np.linalg.inv(Settings.T_hand_offset),
-                                            2, np.pi * 2, 20, np.pi * 80)
-
-                else:
-                    torso_builder = (
-                        rby.CartesianImpedanceControlCommandBuilder()
-                        .set_command_header(rby.CommandHeaderBuilder().set_control_hold_time(Settings.dt * 10))
-                        .set_minimum_time(Settings.dt * 1.01)
-                        .set_joint_stiffness([400.] * 6)
-                        .set_joint_torque_limit([500] * 6)
-                        .add_joint_limit("torso_1", -0.523598776, 1.3)
-                        .add_joint_limit("torso_2", -2.617993878, -0.2)
-                        .set_stop_joint_position_tracking_error(0)
-                        .set_stop_orientation_tracking_error(0)
-                        .set_stop_joint_position_tracking_error(0)
-                        .set_reset_reference(torso_reset)
-                    )
-                    right_builder = (
-                        rby.CartesianImpedanceControlCommandBuilder()
-                        .set_command_header(rby.CommandHeaderBuilder().set_control_hold_time(Settings.dt * 10))
-                        .set_minimum_time(Settings.dt * 1.01)
-                        .set_joint_stiffness([80, 80, 80, 80, 80, 80, 40])
-                        .set_joint_torque_limit([30] * 7)
-                        .add_joint_limit("right_arm_3", -2.6, -0.5)
-                        .add_joint_limit("right_arm_5", 0.2, 1.9)
-                        .set_stop_joint_position_tracking_error(0)
-                        .set_stop_orientation_tracking_error(0)
-                        .set_stop_joint_position_tracking_error(0)
-                        .set_reset_reference(right_reset)
-                    )
-                    left_builder = (
-                        rby.CartesianImpedanceControlCommandBuilder()
-                        .set_command_header(rby.CommandHeaderBuilder().set_control_hold_time(Settings.dt * 10))
-                        .set_minimum_time(Settings.dt * 1.01)
-                        .set_joint_stiffness([80, 80, 80, 80, 80, 80, 40])
-                        .set_joint_torque_limit([30] * 7)
-                        .add_joint_limit("left_arm_3", -2.6, -0.5)
-                        .add_joint_limit("left_arm_5", 0.2, 1.9)
-                        .set_stop_joint_position_tracking_error(0)
-                        .set_stop_orientation_tracking_error(0)
-                        .set_stop_joint_position_tracking_error(0)
-                        .set_reset_reference(left_reset)
-                    )
-                    torso_builder.add_target("base", "link_torso_5", torso_T, 1, np.pi * 0.5, 10, np.pi * 20)
-                    right_builder.add_target("base", "link_right_arm_6",
-                                             right_T @ np.linalg.inv(Settings.T_hand_offset),
-                                             2, np.pi * 2, 20, np.pi * 80)
-                    left_builder.add_target("base", "link_left_arm_6", left_T @ np.linalg.inv(Settings.T_hand_offset),
-                                            2, np.pi * 2, 20, np.pi * 80)
-
-                    ctrl_builder = (
-                        rby.BodyComponentBasedCommandBuilder()
-                        .set_torso_command(torso_builder)
-                        .set_right_arm_command(right_builder)
-                        .set_left_arm_command(left_builder)
-                    )
-
-                torso_reset = False
-                right_reset = False
-                left_reset = False
-
-                stream.send_command(
-                    rby.RobotCommandBuilder().set_command(
-                        rby.ComponentBasedCommandBuilder()
-                        .set_head_command(
-                            rby.JointPositionCommandBuilder()
-                            .set_command_header(rby.CommandHeaderBuilder().set_control_hold_time(Settings.dt * 10))
-                            .set_position([float(yaw), float(pitch)])
-                            .set_minimum_time(Settings.dt * 1.01)
-                        )
-                        .set_mobility_command(
-                            rby.SE2VelocityCommandBuilder()
-                            .set_command_header(rby.CommandHeaderBuilder().set_control_hold_time(Settings.dt * 10))
-                            .set_velocity(-SystemContext.vr_state.mobile_linear_velocity,
-                                          -SystemContext.vr_state.mobile_angular_velocity)
-                            .set_minimum_time(Settings.dt * 1.01)
-                        )
-                        .set_body_command(
-                            ctrl_builder
-                        )
-                    )
+                # Debug print of right EEF XYZ (target)
+                logging.info(
+                    f"Right EEF target position: x={pose7[0]:.4f}, y={pose7[1]:.4f}, z={pose7[2]:.4f}"
                 )
-            except Exception as e:
-                logging.error(e)
-                stream = None
-                exit(1)
 
-        # ...
+                T_target = pose7_to_T(pose7)
+            except Exception as e:
+                logging.error(f"TeleVision step error: {e}")
+                continue
+
+            # send right-arm Cartesian impedance
+            try:
+                right_arm_cmd = (
+                    rby.CartesianImpedanceControlCommandBuilder()
+                    .set_command_header(
+                        rby.CommandHeaderBuilder().set_control_hold_time(Settings.HOLD_SEC)
+                    )
+                    .set_minimum_time(Settings.MIN_TIME)
+                    .set_joint_stiffness(Settings.right_joint_stiffness)
+                    .set_joint_torque_limit(Settings.right_joint_torque_limit)
+                    .set_stop_joint_position_tracking_error(0)
+                    .set_stop_orientation_tracking_error(0)
+                    .set_reset_reference(False)
+                )
+                for name, lo, hi in Settings.right_limits:
+                    right_arm_cmd = right_arm_cmd.add_joint_limit(name, lo, hi)
+
+                right_arm_cmd = right_arm_cmd.add_target(
+                    "base",
+                    "link_right_arm_6",
+                    T_target @ np.linalg.inv(Settings.T_hand_offset),
+                    2,  # pos priority
+                    np.pi * 2,  # pos weight
+                    20,  # ori priority
+                    np.pi * 80,  # ori weight
+                )
+
+                body_cmd = rby.BodyComponentBasedCommandBuilder().set_right_arm_command(
+                    right_arm_cmd
+                )
+                top_cmd = rby.ComponentBasedCommandBuilder().set_body_command(body_cmd)
+                stream.send_command(rby.RobotCommandBuilder().set_command(top_cmd))
+
+            except Exception as e:
+                logging.error(f"send_command error: {e}")
+                try:
+                    if stream is not None:
+                        stream.cancel()
+                except Exception:
+                    pass
+                try:
+                    robot.cancel_control()
+                except Exception:
+                    pass
+                last_stream_fail_time = time.monotonic()
+                stream = None
+                continue
+
+    except KeyboardInterrupt:
+        logging.info("KeyboardInterrupt received.")
+    finally:
+        # Always home on stop (press 'e' or exception)
+        try:
+            move_to_ready_pose(robot)
+        except Exception as e:
+            logging.warning(f"Failed to home on exit: {e}")
+
+        try:
+            if stream is not None:
+                stream.cancel()
+        except Exception:
+            pass
+
+        logging.info("Teleop stopped.")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="RB-Y1 VR Control Launcher")
-
+    parser = argparse.ArgumentParser(description="RB-Y1 TeleVision Right-Arm Teleop (ngrok)")
+    parser.add_argument("--rby1", type=str, default="192.168.30.1:50051", help="RB-Y1 gRPC address")
+    parser.add_argument("--rby1_model", type=str, default="a", help="RB-Y1 model (a/m)")
     parser.add_argument(
-        "-s", "--server", type=str, default="tcp://*:5555",
-        help="ZMQ server address for the UPC (default: tcp://*:5555)"
+        "--teleop_config",
+        type=str,
+        default="/home/aloha/RB_Y1_workspace/rby1-examples-vr-teleop/python/TeleVision/teleop/xhand.yml",
+        help="TeleVision YAML config",
     )
-    parser.add_argument(
-        "--local_ip", required=True, type=str,
-        help="Local Wi-Fi (or LAN) IP address of the UPC"
-    )
-    parser.add_argument(
-        "--meta_quest_ip", required=True, type=str,
-        help="Wi-Fi (or LAN) IP address of the Meta Quest"
-    )
-    parser.add_argument(
-        "--no_gripper", action="store_true",
-        help="Run without gripper support"
-    )
-    parser.add_argument(
-        "--rby1", default="192.168.30.1:50051", type=str,
-        help="gRPC address of the RB-Y1 robot (default: 192.168.30.1:50051)"
-    )
-    parser.add_argument(
-        "--rby1_model", default="a", type=str,
-        help="Model type of the RB-Y1 robot (default: a)"
-    )
-    parser.add_argument(
-        "--no_head", action="store_true", 
-        help="Run without controlling the head"
-    )
-    parser.add_argument(
-        "--whole_body", action="store_true",
-        help="Use a whole-body optimization formulation (single control for all joints)"
-    )
-
     args = parser.parse_args()
     main(args)
