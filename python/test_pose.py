@@ -88,7 +88,7 @@ def reset_safe_pose(robot: Union[rby.Robot_A, rby.Robot_M]):
 
     # Torso ready (radians)
     set_torso("torso_1", 0.5)
-    set_torso("torso_2", -1.0)
+    set_torso("torso_2", -0.9)
     set_torso("torso_3", 0.5)
 
     # --- Right arm → READY POSE (radians) ---

@@ -27,8 +27,8 @@ from TeleVision.xhand.xhand_2f_gripper import XHandController
 
 # === aria imports ===
 import aria.sdk as aria
+from projectaria_tools.core import calibration as aria_calib
 import cv2
-import numpy as np
 from aria_utils.common import quit_keypress, update_iptables
 
 from projectaria_tools.core.sensor_data import ImageDataRecord
@@ -46,9 +46,9 @@ T_conv = np.array(
 )
 
 # Workspace clamps (meters)
-X_RANGE = [0.17, 0.28]
-Y_RANGE = [-0.5, -0.15]
-Z_RANGE = [0.8, 1.2]
+X_RANGE = [-0.05, 0.85]
+Y_RANGE = [-0.65, -0.0]
+Z_RANGE = [0.83, 1.2]
 
 
 def avg_quaternion(quats: np.ndarray) -> np.ndarray:
@@ -100,9 +100,9 @@ class AppState:
         self._hand_opened_once = False
 
         # Smoothing buffers
-        self.arm_pos_buf = deque(maxlen=5)  # 3D
-        self.arm_quat_buf = deque(maxlen=5)  # XYZW
-        self.hand_buf = deque(maxlen=5)  # 12-D
+        self.arm_pos_buf = deque(maxlen=2)  # 3D
+        self.arm_quat_buf = deque(maxlen=2)  # XYZW
+        self.hand_buf = deque(maxlen=2)  # 12-D
 
         # Flow control (s/e/f)
         self.agent_state = "idle"  # "idle" | "start" | "recording" | "stop" | "delete"
@@ -260,23 +260,29 @@ def start_teleop_poller(adapter: TeleopAdapter):
     threading.Thread(target=_run, daemon=True).start()
 
 
-# ===================== Simple HDF5 Demo Logger =====================
 class H5EpisodeLogger:
     """
-    Minimal, robust step-wise HDF5 writer with extendable datasets.
+    RAM-buffered writer: collect frames/actions in lists during recording,
+    and write a single HDF5 file in end(). No per-timestep disk I/O.
     Structure:
-      /meta: attrs (json) + datasets (timestamps, success)
-      /obs/{joint_positions, right_arm_joint_positions, right_ee_pose_4x4, controller_pose_4x4, hand_qpos}
-      /action/{right_cmd_pos, right_cmd_quat_xyzw, hand_cmd_qpos}
-    All datasets are (T, *) with compression.
+      /meta: attrs (env_args as json)
+      /obs/{egocentric_image (T,1024,1024,3) uint8, eef_pose (T,19) float64}
+      /action/{action_absolute (T,19) float64}
     """
 
     def __init__(self, root_dir: Path):
         self.root_dir = Path(root_dir)
         self.root_dir.mkdir(parents=True, exist_ok=True)
-        self.f: Optional[h5py.File] = None
+        self.f: Optional[h5py.File] = None  # kept for API compatibility (unused)
         self.t = 0
+        # RAM buffers
+        self._frames: list[np.ndarray] = []
+        self._eef_list: list[np.ndarray] = []
+        self._act_list: list[np.ndarray] = []
+        self._env_args = None
+        self._started = False
 
+    # kept for compatibility (unused in RAM mode)
     def _create_dset(self, grp, name, shape_tail, dtype=np.float32):
         maxshape = (None,) + shape_tail
         return grp.create_dataset(
@@ -290,86 +296,100 @@ class H5EpisodeLogger:
         )
 
     def start(self, env_args: dict):
-        # Create new file name with timestamp
-        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        out_path = self.root_dir / f"episode_{ts}.hdf5"
-        self.f = h5py.File(out_path, "w")
+        # reset RAM buffers and mark started
+        self._frames.clear()
+        self._eef_list.clear()
+        self._act_list.clear()
+        self._env_args = env_args
+        self._started = True
         self.t = 0
-
-        # Meta
-        meta = self.f.create_group("meta")
-        meta.attrs["env_args"] = json.dumps(env_args)
-        meta.create_dataset("timestamps", shape=(0,), maxshape=(None,), dtype=np.float64)
-        meta.create_dataset("success", shape=(1,), dtype=np.int8)  # filled at end
-        meta["success"][0] = -1  # unknown
-
-        # Obs / Action groups
-        obs = self.f.create_group("obs")
-        act = self.f.create_group("action")
-
-        # Observations
-        n_joints = len(SystemContext.robot_model.robot_joint_names)
-        self._create_dset(obs, "joint_positions", (n_joints,))
-        right_arm_len = len(getattr(SystemContext.robot_model, "right_arm_idx", []))
-        self._create_dset(obs, "right_arm_joint_positions", (right_arm_len,))
-        self._create_dset(obs, "right_ee_pose_4x4", (4, 4))
-        self._create_dset(obs, "controller_pose_4x4", (4, 4))
-        self._create_dset(obs, "hand_qpos", (12,))
-
-        # Actions
-        self._create_dset(act, "right_cmd_pos", (3,))
-        self._create_dset(act, "right_cmd_quat_xyzw", (4,))
-        self._create_dset(act, "hand_cmd_qpos", (12,))
-
-        # Images
-        self._create_dset(obs, "rgb_image", (640, 640, 3), dtype=np.uint8)
-
-        self.f.flush()
+        self.f = None  # not opening a file here (RAM mode)
 
     def _append_row(self, dset, row):
-        dset.resize((self.t + 1,) + dset.shape[1:])
-        dset[self.t] = row
+        # not used in RAM mode; kept for signature compatibility
+        pass
 
-    def step(
-        self,
-        timestamp: float,
-        obs_dict: dict,
-        act_dict: dict,
-    ):
-        if self.f is None:
+    def step(self, timestamp: float, obs_dict: dict, act_dict: dict):
+        if not self._started:
             return
-        # timestamps
-        ts_d = self.f["/meta/timestamps"]
-        ts_d.resize((self.t + 1,))
-        ts_d[self.t] = timestamp
-
-        # obs
-        ogrp = self.f["/obs"]
-        self._append_row(ogrp["joint_positions"], obs_dict["joint_positions"])
-        self._append_row(ogrp["right_arm_joint_positions"], obs_dict["right_arm_joint_positions"])
-        self._append_row(ogrp["right_ee_pose_4x4"], obs_dict["right_ee_pose_4x4"])
-        self._append_row(ogrp["controller_pose_4x4"], obs_dict["controller_pose_4x4"])
-        self._append_row(ogrp["hand_qpos"], obs_dict["hand_qpos"])
-
-        # action
-        agrp = self.f["/action"]
-        self._append_row(agrp["right_cmd_pos"], act_dict["right_cmd_pos"])
-        self._append_row(agrp["right_cmd_quat_xyzw"], act_dict["right_cmd_quat_xyzw"])
-        self._append_row(agrp["hand_cmd_qpos"], act_dict["hand_cmd_qpos"])
-
-        # rgb_image
-        self._append_row(ogrp["rgb_image"], obs_dict["rgb_image"])
-
+        # Copy to detach from producer memory
+        self._frames.append(np.asarray(obs_dict["egocentric_image"], dtype=np.uint8).copy())
+        self._eef_list.append(np.asarray(obs_dict["eef_pose"], dtype=np.float64).copy())
+        self._act_list.append(np.asarray(act_dict["action_absolute"], dtype=np.float64).copy())
         self.t += 1
-        self.f.flush()
 
     def end(self, success: bool):
-        if self.f is None:
+        # Nothing to do if not started
+        if not self._started:
             return
-        self.f["/meta/success"][0] = 1 if success else 0
-        self.f.flush()
-        self.f.close()
+
+        # If user cancelled or nothing recorded, just drop buffers
+        if (not success) or (self.t == 0):
+            self._frames.clear()
+            self._eef_list.clear()
+            self._act_list.clear()
+            self._started = False
+            self._env_args = None
+            self.f = None
+            return
+
+        # Assemble arrays
+        imgs = np.stack(self._frames, axis=0)           # (T,1024,1024,3) uint8
+        eef  = np.stack(self._eef_list, axis=0)         # (T,19) float64
+        act  = np.stack(self._act_list, axis=0)         # (T,19) float64
+
+        # Create file once, write all, close
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_path = self.root_dir / f"episode_{ts}.hdf5"
+        with h5py.File(out_path, "w") as f:
+            meta = f.create_group("meta")
+            meta.attrs["env_args"] = json.dumps(self._env_args)
+
+            obs = f.create_group("obs")
+            actg = f.create_group("action")
+
+            # Images: avoid heavy compression to keep end() quick
+            obs.create_dataset(
+                "egocentric_image",
+                data=imgs,
+                dtype=np.uint8,
+                chunks=(1, 1024, 1024, 3),
+                compression=None  # set to "lzf" if you prefer light compression
+            )
+
+            obs.create_dataset(
+                "eef_pose",
+                data=eef,
+                dtype=np.float64,
+                chunks=(1, eef.shape[1]),
+                compression="gzip",
+                compression_opts=4,
+            )
+
+            actg.create_dataset(
+                "action_absolute",
+                data=act,
+                dtype=np.float64,
+                chunks=(1, act.shape[1]),
+                compression="gzip",
+                compression_opts=4,
+            )
+
+        logging.info(f"[LOG] Episode saved: {out_path}")
+
+        # Reset state
+        self._frames.clear()
+        self._eef_list.clear()
+        self._act_list.clear()
+        self._started = False
+        self._env_args = None
+        self.t = 0
         self.f = None
+
+
+# --- Recorder thread control (same names), with safe join to avoid data loss ---
+_RECORDER_THREAD = None  # internal handle
+
 
 
 # ===================== Utilities =====================
@@ -394,8 +414,8 @@ def keyboard_listener():
 
 def reset_safe_pose(robot: Union[rby.Robot_A, rby.Robot_M]):
     """Torso ready, RIGHT arm → ready pose, LEFT kept; then hard-release so streaming can start immediately."""
-    HOLD_TIME_S = 0.0  # no hold after move
-    MOVE_TIME_S = 0.8  # quick move to reduce “cling”
+    HOLD_TIME_S = 1.0  # no hold after move
+    MOVE_TIME_S = 1.2  # quick move to reduce “cling”
     try:
         # Ensure Idle before sending the reset move
         cm = robot.get_control_manager_state()
@@ -476,10 +496,16 @@ def reset_safe_pose(robot: Union[rby.Robot_A, rby.Robot_M]):
         robot.send_command(rby.RobotCommandBuilder().set_command(builder)).get()
 
         # HARD RELEASE so you can take over immediately
-        robot.cancel_control()  # drop any lingering hold
-        robot.wait_for_control_ready(2000)  # ensure CM = Idle
-        time.sleep(0.05)  # tiny settle
-        robot.enable_control_manager(unlimited_mode_enabled=True)  # ready for new stream now
+        deadline = time.time() + MOVE_TIME_S + HOLD_TIME_S + 0.3
+        while time.time() < deadline:
+            try:
+                cm = robot.get_control_manager_state()
+                # 控制器空闲(Idle)表示上一条命令生命周期结束
+                if cm.control_state == rby.ControlManagerState.ControlState.Idle:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.05)
         logging.info("Reset done & fully released — safe to start streaming commands immediately.")
 
     except Exception as e:
@@ -639,6 +665,8 @@ def main(args: argparse.Namespace):
     last_cmd_pos = np.zeros(3, dtype=float)
     last_cmd_quat = np.array([0, 0, 0, 1], dtype=float)
     last_hand_cmd = np.zeros(12, dtype=np.float32)
+    recorder_thread = None
+
 
     inflight = deque(maxlen=2)
     clamp_hit_count = np.array([0, 0, 0], dtype=int)
@@ -672,9 +700,18 @@ def main(args: argparse.Namespace):
                 reset_safe_pose(robot)
                 log.info(f"[START] cm after  reset: {_cm_snapshot(robot).get('state')}")
 
-                robot.wait_for_control_ready(1000)
+                # === 等待复位完成（与 reset_safe_pose 的 MOVE+HOLD 对齐）===
+                deadline = time.time() + 1.2 + 1.0 + 0.3  # MOVE_TIME_S + HOLD_TIME_S + margin
+                while time.time() < deadline:
+                    try:
+                        cm = robot.get_control_manager_state()
+                        if cm.control_state == rby.ControlManagerState.ControlState.Idle:
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(0.05)
 
-                # Right EE start
+                # === 现在才抓“起点姿态”（避免把复位过程当成起点）===
                 if STATE.joint_positions.size:
                     dyn_state.set_q(STATE.joint_positions.copy())
                     dyn_robot.compute_forward_kinematics(dyn_state)
@@ -688,22 +725,34 @@ def main(args: argparse.Namespace):
                     else np.eye(4)
                 )
 
-                # (re)open persistent stream
+                # === 现在才开流（避免抢占复位命令）===
                 try:
                     if stream is not None:
                         stream.cancel()
                         stream = None
                 except Exception:
                     stream = None
+
                 if robot.wait_for_control_ready(0):
                     stream = robot.create_command_stream()
+                else:
+                    # 若此刻未 Idle，再等一小会儿
+                    for _ in range(20):
+                        time.sleep(0.05)
+                        if robot.wait_for_control_ready(0):
+                            stream = robot.create_command_stream()
+                            break
 
+                # === 现在才开始记录，避免把复位画面写进 HDF5 ===
                 logger.start(ENV_ARGS)
                 STATE.arm_pos_buf.clear()
                 STATE.arm_quat_buf.clear()
                 STATE.hand_buf.clear()
                 STATE._hand_opened_once = False
+
                 STATE.agent_state = "recording"
+                recorder_thread = None
+
                 inflight.clear()
                 right_reset_latch = True
                 log.info("[STATE] start -> recording")
@@ -917,55 +966,62 @@ def main(args: argparse.Namespace):
 
             # ================= LOG PACK =================
             try:
+                # FK for current EE pose
                 if STATE.joint_positions.size:
                     dyn_state.set_q(STATE.joint_positions.copy())
                     dyn_robot.compute_forward_kinematics(dyn_state)
-                    right_ee_pose = dyn_robot.compute_transformation(dyn_state, 0, 1)
+                    right_ee_pose = dyn_robot.compute_transformation(dyn_state, 0, 1)  # 4x4
                 else:
                     right_ee_pose = np.eye(4)
 
-                if STATE.joint_positions.size and right_arm_idx:
-                    right_arm_q = np.array(
-                        [STATE.joint_positions[i] for i in right_arm_idx], dtype=np.float32
-                    )
+                # image: 1024x1024 RGB uint8
+                # image: 1024x1024 RGB uint8
+                if aria.CameraId.Rgb in observer.images:
+                    img = observer.images[aria.CameraId.Rgb]
+                    img = np.rot90(img, -1)
+                    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+                    rgb_image = cv2.resize(img, (1024, 1024))
                 else:
-                    right_arm_q = np.zeros((len(right_arm_idx),), dtype=np.float32)
+                    rgb_image = np.zeros((1024, 1024, 3), dtype=np.uint8)
 
-                controller_pose = STATE.right_controller_current_pose.copy()
-                hand_qpos_obs = (
-                    np.array(STATE.right_hand_qpos, dtype=np.float32)
-                    if STATE.right_hand_qpos is not None
-                    else np.zeros(12, dtype=np.float32)
+
+                # eef_pose: (19,) = pos(3) + quat_xyzw(4) + xhand(12)
+                eef_pos = right_ee_pose[:3, 3].astype(np.float64)  # (3,)
+                eef_quat = R.from_matrix(right_ee_pose[:3, :3]).as_quat().astype(np.float64)  # (4,)
+                if last_hand_cmd is not None and last_hand_cmd.size == 12:
+                    xhand_q12_obs = last_hand_cmd.astype(np.float64)  # (12,)
+                else:
+                    xhand_q12_obs = np.zeros(12, dtype=np.float64)
+                eef_pose = np.concatenate([eef_pos, eef_quat, xhand_q12_obs], axis=0)  # (19,)
+
+                # action_absolute: define your layout; example = pos(3) + quat(4) + gripper(1)
+                # last_cmd_pos: (3,), last_cmd_quat: (4,)
+                # gripper scalar: use mean of 12-d hand cmd if present, else 0.0
+                # action_absolute: (19,) = pos(3) + quat_xyzw(4) + xhand(12)
+                if last_hand_cmd is not None and last_hand_cmd.size == 12:
+                    xhand_q12_cmd = last_hand_cmd.astype(np.float64)
+                else:
+                    xhand_q12_cmd = np.zeros(12, dtype=np.float64)
+                action_absolute = np.concatenate(
+                    [
+                        last_cmd_pos.astype(np.float64),
+                        last_cmd_quat.astype(np.float64),
+                        xhand_q12_cmd,
+                    ],
+                    axis=0,
                 )
 
-                rgb_image = np.zeros((640, 640, 3), dtype=np.uint8)
-                if aria.CameraId.Rgb in observer.images:
-                    rgb_image = np.rot90(observer.images[aria.CameraId.Rgb], -1)
-                    rgb_image = cv2.cvtColor(rgb_image, cv2.COLOR_BGR2RGB)
-                    cv2.resize(rgb_image, (640, 640))
-
                 obs = {
-                    "joint_positions": (
-                        STATE.joint_positions.astype(np.float32)
-                        if STATE.joint_positions.size
-                        else np.zeros(dof_n, dtype=np.float32)
-                    ),
-                    "right_arm_joint_positions": right_arm_q,
-                    "right_ee_pose_4x4": right_ee_pose.astype(np.float32),
-                    "controller_pose_4x4": controller_pose.astype(np.float32),
-                    "hand_qpos": hand_qpos_obs,
-                    "rgb_image": rgb_image,
+                    "egocentric_image": rgb_image,  # (1024,1024,3) uint8
+                    "eef_pose": eef_pose,  # (19,) float64
                 }
 
                 act = {
-                    "right_cmd_pos": last_cmd_pos,
-                    "right_cmd_quat_xyzw": last_cmd_quat,
-                    "hand_cmd_qpos": (
-                        last_hand_cmd if hand is not None else np.zeros(12, dtype=np.float32)
-                    ),
+                    "action_absolute": action_absolute,  # (8,) float64 in this example
                 }
 
-                logger.step(timestamp=time.time(), obs_dict=obs, act_dict=act)
+                logger.step(time.time(), obs, act)
+
 
             except Exception as e:
                 log.error(f"[LOG] error: {e}")
